@@ -10,6 +10,7 @@ from .password import is_password_hash, verify_password
 
 _CONFIG_FILE = "tuxd-win.conf"
 _GUESS_LOCK = threading.Lock()
+_CONFIG_LOCK = threading.Lock()
 
 
 class ConfigAgentMixin:
@@ -95,19 +96,35 @@ class ConfigAgentMixin:
     def _set_password_hash(self, password_hash):
         if password_hash and not is_password_hash(password_hash):
             raise ValueError("Not a password hash")
+        self._set_conf_value("device", "password_hash", password_hash)
+
+    def save_api_key(self, key):
+        self._set_conf_value("home-assistant", "api_key", key)
+
+    def _set_conf_value(self, section, key, value):
+        with _CONFIG_LOCK:
+            self._set_conf_value_locked(section, key, value)
+        self.config.setdefault(section, {})[key] = value
+
+    def _set_conf_value_locked(self, section, key, value):
         with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
             text = f.read()
-        line = f'  password_hash: "{password_hash}"'
-        if re.search(r"^  password_hash:.*$", text, flags=re.M):
-            text = re.sub(r"^  password_hash:.*$", lambda _m: line, text, count=1, flags=re.M)
-        elif re.search(r"^device:[ \t]*(#.*)?$", text, flags=re.M):
-            text = re.sub(r"^device:[ \t]*(#.*)?$", lambda m: m.group(0) + "\n" + line, text, count=1, flags=re.M)
+        head = re.search(rf"^{re.escape(section)}:[ \t]*(#.*)?$", text, flags=re.M)
+        if not head:
+            raise ValueError(f"No {section}: section in {_CONFIG_FILE}")
+        end = re.search(r"^[^\s#]", text[head.end():], flags=re.M)
+        body_end = head.end() + (end.start() if end else len(text) - head.end())
+        body = text[head.end():body_end]
+        line = f'  {key}: "{value}"'
+        pattern = rf"^  {re.escape(key)}:.*$"
+        if re.search(pattern, body, flags=re.M):
+            body = re.sub(pattern, lambda _m: line, body, count=1, flags=re.M)
         else:
-            raise ValueError("No device: section in tuxd-win.conf")
+            body = "\n" + line + body
+        text = text[:head.end()] + body + text[body_end:]
         with open(_CONFIG_FILE, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         self._config_own_write_mtime = os.path.getmtime(_CONFIG_FILE)
-        self.config.setdefault("device", {})["password_hash"] = password_hash
 
     def _send_config_response(self, request_id, ok, content=None, error=None, auth=None):
         sender = getattr(self, "_send_wait", None)
@@ -134,8 +151,10 @@ class ConfigAgentMixin:
             self._stop_event.wait(timeout=2.0)
             if self._stop_event.is_set():
                 return
-            current = _mtime()
+            with _CONFIG_LOCK:
+                current = _mtime()
+                own = getattr(self, "_config_own_write_mtime", None)
             if current is not None and current != last:
                 last = current
-                if current != getattr(self, "_config_own_write_mtime", None):
+                if current != own:
                     self._hard_restart()

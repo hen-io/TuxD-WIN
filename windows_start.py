@@ -12,7 +12,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 GITHUB_REPO = "hen-io/TuxD-WIN"
 CONFIG_FILE = "tuxd-win.conf"
 
@@ -286,8 +286,22 @@ class TuxDWinAgent(
 
 
 
-def _github_headers():
+_TOKEN_HOSTS = {"github.com", "api.github.com"}
+
+
+def _token_allowed(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return (parts.scheme == "https" and (parts.hostname or "").lower() in _TOKEN_HOSTS
+                and parts.port in (None, 443))
+    except ValueError:
+        return False
+
+
+def _github_headers(url):
     headers = {"User-Agent": "TuxD-Win-Updater"}
+    if not _token_allowed(url):
+        return headers
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if not token:
         try:
@@ -302,7 +316,8 @@ def _github_headers():
 class _NoAuthOnRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+        if new is not None and (not _token_allowed(newurl) or
+                                urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc):
             new.headers = {k: v for k, v in new.headers.items() if k.lower() != "authorization"}
         return new
 
@@ -321,7 +336,7 @@ def _is_cert_error(exc):
 
 
 def _github_download(url, dest, timeout):
-    headers = _github_headers()
+    headers = _github_headers(url)
     req = urllib.request.Request(url, headers=headers)
     try:
         with _urlopen(req, timeout) as resp, open(dest, "wb") as f:

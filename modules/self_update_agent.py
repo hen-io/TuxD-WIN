@@ -119,6 +119,9 @@ class SelfUpdateMixin:
         url = (url or "").strip()
         if not url:
             return
+        if (self.config.get("device", {}) or {}).get("password_hash"):
+            print("TuxD-Win: install from URL refused: this device has a password. Update from GitHub instead.")
+            return
 
         self._self_update_installing = True
         import threading
