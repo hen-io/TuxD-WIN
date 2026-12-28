@@ -89,7 +89,7 @@ def _first_edit(user, tpl, u_range, t_range, indent, path, tpl_data, user_data, 
     return None
 
 
-_RETIRED = (("host_update", "auto_reboot"),)
+_RETIRED = (("host_update", "auto_reboot"), ("device", "refresh_entities"))
 
 
 def _remove_retired(user, log):

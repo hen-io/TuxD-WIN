@@ -16,8 +16,14 @@
 #   powershell -ExecutionPolicy Bypass -File install-windows.ps1
 #   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -PythonPath "C:\Program Files\Python313\python.exe"
 
+#
+# The agent runs as SYSTEM from this folder, so whoever can write here can run
+# anything as SYSTEM (and read the agent's key). Ordinary users therefore lose
+# their access to it; -KeepPermissions leaves the folder as it is.
+
 param(
-    [string]$PythonPath = ""
+    [string]$PythonPath = "",
+    [switch]$KeepPermissions
 )
 
 $ErrorActionPreference = "Stop"
@@ -149,6 +155,35 @@ function Get-SelfTestFailure {
     return "Self-test as SYSTEM failed: $why$report`nNo scheduled task was registered or changed."
 }
 
+function Protect-InstallFolder {
+    # Takes away what a folder made in C:\ gives everyone (it inherits it from
+    # the drive). SYSTEM, Administrators and an account named on its own keep
+    # theirs. By SID: the group names are translated on a localized Windows.
+    param([string]$Dir)
+    $path = [IO.Path]::GetFullPath($Dir).TrimEnd('\')
+    if ($path -eq [IO.Path]::GetPathRoot($path).TrimEnd('\')) {
+        Write-Warning "$Dir is the root of a drive - its permissions were left as they are. Move TuxD-Win to a folder of its own."
+        return
+    }
+    $everyone = @("*S-1-1-0", "*S-1-5-11", "*S-1-5-32-545", "*S-1-5-4")  # Everyone, Authenticated Users, Users, Interactive
+    $ok = Invoke-Native {
+        & icacls $path /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /C /Q 2>&1 | Out-Null
+        $granted = $LASTEXITCODE -eq 0
+        & icacls $path /inheritance:d /C /Q 2>&1 | Out-Null
+        $granted = $granted -and $LASTEXITCODE -eq 0
+        if ($granted) {
+            & icacls $path /remove:g $everyone /T /C /Q 2>&1 | Out-Null
+            $granted = $LASTEXITCODE -eq 0
+        }
+        $granted
+    }
+    if ($ok) {
+        Write-Host "Ordinary users no longer have access to $path (-KeepPermissions leaves it alone)."
+    } else {
+        Write-Warning "Could not restrict the permissions of $path. Anyone who can write there can run code as SYSTEM."
+    }
+}
+
 # ---------------------------------------------------------------- main
 
 $InstallDir = $PSScriptRoot
@@ -194,6 +229,8 @@ if (-not (Test-Path $confPath)) {
     exit 1
 }
 Write-Host "tuxd-win.conf is left untouched - edit device.name and home-assistant.url/pairing_key before starting the task."
+
+if (-not $KeepPermissions) { Protect-InstallFolder $InstallDir }
 
 $taskName = "TuxD-Win"
 $scriptPath = Join-Path $InstallDir "windows_start.py"
@@ -245,4 +282,5 @@ Write-Host "# Edit $confPath now if you haven't already, then start it with:"
 Write-Host "#   Start-ScheduledTask -TaskName $taskName"
 Write-Host "# Check on it with:"
 Write-Host "#   Get-ScheduledTaskInfo -TaskName $taskName"
+Write-Host "# What it does is logged in tuxd-win.log, in the same folder."
 Write-Host "############################################################"

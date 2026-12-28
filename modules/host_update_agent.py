@@ -11,7 +11,8 @@ _UPDATE_CHECK_SCRIPT = (
     "$r = $s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0'); "
     "Write-Output $r.Updates.Count; "
     "foreach ($u in $r.Updates) { Write-Output ($u.Title -replace '[^\\x20-\\x7E]', '?') } "
-    "} catch { Write-Output '-1' }"
+    "} catch { Write-Output '-1' }; "
+    "try { Write-Output ('REBOOT:' + (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) } catch { }"
 )
 
 _MAX_LISTED_UPDATES = 50
@@ -89,8 +90,21 @@ class HostUpdateMixin:
             f"{self.base_topic}/updates_available",
             icon="mdi:package-up",
         )
+        self._binary_sensor_discovery(
+            "reboot_required",
+            "Reboot required",
+            f"{self.base_topic}/host_update/reboot_required",
+            icon="mdi:restart-alert",
+            attributes_topic=f"{self.base_topic}/host_update/reboot_required_attributes",
+            entity_category="diagnostic",
+        )
         if self._host_update_last_count is None:
             self._publish_host_update_state(0, in_progress=False)
+
+    def _publish_reboot_required(self, required):
+        base = f"{self.base_topic}/host_update/reboot_required"
+        self.publish(base, "ON" if required else "OFF")
+        self.publish(f"{base}_attributes", json.dumps({"reason": "Windows updates" if required else ""}))
 
     def _publish_host_update_state(self, count, in_progress, titles=None):
         count = count if count and count > 0 else 0
@@ -173,6 +187,8 @@ class HostUpdateMixin:
             with self.busy("Windows Update: checking"):
                 output = run_powershell(_UPDATE_CHECK_SCRIPT, timeout=180)
             lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
+            if lines and lines[-1].startswith("REBOOT:"):
+                self._publish_reboot_required(lines.pop() == "REBOOT:True")
             if lines:
                 count = int(lines[0])
                 if count > 0:

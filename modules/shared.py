@@ -28,22 +28,6 @@ def entity_object_id(object_id):
     )
 
 
-def run_cmd(cmd: str, env=None):
-    if not cmd or cmd.strip() == "":
-        return ""
-    try:
-        result = subprocess.run(
-            cmd,
-            shell=True,
-            capture_output=True,
-            text=True,
-            env=env
-        )
-        return result.stdout.strip()
-    except Exception as e:
-        return f"ERR: {e}"
-
-
 def run_powershell(script: str, timeout=30):
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:

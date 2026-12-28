@@ -9,6 +9,7 @@ class SelfUpdateMixin:
         self._self_update_allow_install = bool(device_cfg.get("self_update_allow_install", True))
         self._self_update_installing = False
         self._self_update_last_state = None
+        self._self_update_found = (None, None, None, None)
 
     def register_self_update(self):
         base = f"{self.base_topic}/self_update"
@@ -44,12 +45,12 @@ class SelfUpdateMixin:
             )
 
     def _self_update_check(self, force=False):
-        if not callable(self._update_checker):
-            return None, None, None, None
-        try:
-            return self._update_checker(force=force)
-        except Exception:
-            return None, None, None, None
+        if callable(self._update_checker):
+            try:
+                self._self_update_found = self._update_checker(force=force)
+            except Exception as e:
+                print(f"TuxD-Win: update check failed: {e!r}")
+        return self._self_update_found
 
     def _publish_self_update_state(self, force=False):
         base = f"{self.base_topic}/self_update"

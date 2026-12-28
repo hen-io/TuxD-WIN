@@ -12,7 +12,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 GITHUB_REPO = "hen-io/TuxD-WIN"
 CONFIG_FILE = "tuxd-win.conf"
 
@@ -59,12 +59,61 @@ _MAX_BACKOFF = 30.0
 _SUPERVISOR_PID_ARG = "--supervisor-pid="
 
 
+LOG_FILE = "tuxd-win.log"
+_LOG_BYTES = 1024 * 1024
+
+
+class _Log:
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def write(self, line):
+        line = line.rstrip()
+        if not line:
+            return
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        try:
+            with self._lock:
+                try:
+                    if self.path.stat().st_size >= _LOG_BYTES:
+                        os.replace(self.path, f"{self.path}.1")
+                except OSError:
+                    pass
+                with open(self.path, "a", encoding="utf-8", errors="replace") as f:
+                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+        except OSError:
+            pass
+
+    def follow(self, stream):
+        def loop():
+            for line in stream:
+                self.write(line)
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        return thread
+
+
 def _child_command():
     return [sys.executable, str(Path(__file__).resolve()), "--child", f"{_SUPERVISOR_PID_ARG}{os.getpid()}"]
 
 
+def _start_child(log):
+    child = subprocess.Popen(
+        _child_command(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8:replace"},
+    )
+    return child, log.follow(child.stdout)
+
+
 def _supervise():
-    print(f"TuxD-Win supervisor {VERSION}: started (pid {os.getpid()})", flush=True)
+    log = _Log(Path(__file__).resolve().parent / LOG_FILE)
+    log.write(f"TuxD-Win supervisor {VERSION}: started (pid {os.getpid()})")
     fast_exits = 0
     child = None
     try:
@@ -72,13 +121,14 @@ def _supervise():
             started = time.monotonic()
             code = "not started"
             try:
-                child = subprocess.Popen(_child_command())
+                child, output = _start_child(log)
                 while True:
                     try:
                         code = child.wait(timeout=1.0)
                         break
                     except subprocess.TimeoutExpired:
                         pass
+                output.join(timeout=2.0)
             except OSError as e:
                 code = repr(e)
             child = None
@@ -90,7 +140,7 @@ def _supervise():
             else:
                 fast_exits = 0
                 delay = _RESTART_DELAY
-            print(f"TuxD-Win supervisor: agent exited ({code}) after {ran:.0f}s, restarting in {delay:.0f}s", flush=True)
+            log.write(f"TuxD-Win supervisor: agent exited ({code}) after {ran:.0f}s, restarting in {delay:.0f}s")
             time.sleep(delay)
     except KeyboardInterrupt:
         if child is not None:
@@ -238,11 +288,14 @@ class TuxDWinAgent(
             self.register_host_update,
             self.register_self_update,
         )
+        complete = True
         for registrar in registrars:
             try:
                 registrar()
             except Exception as e:
+                complete = False
                 print(f"TuxD-Win: {registrar.__name__} failed: {e!r}")
+        return complete
 
     def on_message(self, client, userdata, msg):
         topic = msg.topic
@@ -336,6 +389,8 @@ def _is_cert_error(exc):
 
 
 def _github_download(url, dest, timeout):
+    if urllib.parse.urlsplit(url).scheme not in ("https", "http"):
+        raise RuntimeError(f"Not a web address: {url[:200]}")
     headers = _github_headers(url)
     req = urllib.request.Request(url, headers=headers)
     try:
@@ -362,11 +417,11 @@ def _github_download(url, dest, timeout):
     curl = shutil.which("curl.exe") or shutil.which("curl")
     if not curl:
         raise RuntimeError("certificate verification failed and curl.exe is not available as a fallback")
-    cmd = [curl, "--fail", "--silent", "--show-error", "--location", "--max-time", str(int(timeout)), "--output", str(dest)]
-    for key, value in headers.items():
-        cmd += ["--header", f"{key}: {value}"]
-    cmd.append(url)
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 15)
+    cmd = [curl, "--fail", "--silent", "--show-error", "--location", "--proto", "=https,http", "--max-time",
+           str(int(timeout)), "--output", str(dest), "--config", "-", "--url", url]
+    config = "".join('header = "{}"\n'.format(f"{key}: {value}".replace("\\", "\\\\").replace('"', '\\"'))
+                     for key, value in headers.items())
+    result = subprocess.run(cmd, input=config, capture_output=True, text=True, errors="replace", timeout=timeout + 15)
     if result.returncode != 0:
         raise RuntimeError(f"curl failed ({result.returncode}): {(result.stderr or '').strip()[:300]}")
 
@@ -396,22 +451,14 @@ _RELEASE_SEEN = {}
 
 
 def check_for_update(force=False):
-    try:
-        feed_tag = _newest_feed_tag()
-    except Exception as e:
-        print(f"TuxD-Win: update check failed: {e!r}")
-        return None, None, None, None
+    feed_tag = _newest_feed_tag()
     if not feed_tag or not _is_newer(feed_tag, VERSION):
         return None, None, None, None
-    if feed_tag in _RELEASE_SEEN:
+    if feed_tag in _RELEASE_SEEN and not force:
         return _RELEASE_SEEN[feed_tag]
-    try:
-        release = json.loads(_github_read(
-            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", 15,
-        ).decode("utf-8"))
-    except Exception as e:
-        print(f"TuxD-Win: update check failed: {e!r}")
-        return None, None, None, None
+    release = json.loads(_github_read(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", 15,
+    ).decode("utf-8"))
     _RELEASE_SEEN[feed_tag] = _release_update(release)
     return _RELEASE_SEEN[feed_tag]
 
@@ -472,6 +519,36 @@ def _find_release_root(extracted_dir: Path):
     return extracted_dir
 
 
+def _remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
+
+
+def _swap_in(release_root, install_dir, names):
+    stage = install_dir / ".tuxd-update"
+    _remove(stage)
+    new, old = stage / "new", stage / "old"
+    old.mkdir(parents=True)
+    shutil.copytree(release_root, new)
+    done = []
+    try:
+        for name in names:
+            if (install_dir / name).exists():
+                os.replace(install_dir / name, old / name)
+            done.append(name)
+            os.replace(new / name, install_dir / name)
+    except Exception:
+        for name in reversed(done):
+            _remove(install_dir / name)
+            if (old / name).exists():
+                os.replace(old / name, install_dir / name)
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def apply_update(new_version, source_type, source_value):
     install_dir = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory() as td:
@@ -494,16 +571,8 @@ def apply_update(new_version, source_type, source_value):
             except Exception as e:
                 print(f"TuxD-Win: could not update {CONFIG_FILE} with new options: {e!r}")
 
-        for item in release_root.iterdir():
-            if item.name == CONFIG_FILE and conf_path.exists():
-                continue
-            dest = install_dir / item.name
-            if dest.exists():
-                if dest.is_dir():
-                    shutil.rmtree(dest)
-                else:
-                    dest.unlink()
-            shutil.move(str(item), str(dest))
+        _swap_in(release_root, install_dir, [
+            item.name for item in release_root.iterdir() if item.name != CONFIG_FILE or not conf_path.exists()])
 
     print(f"TuxD-Win: updated to {new_version}, exiting for the supervisor to restart into the new version...")
     time.sleep(1.0)

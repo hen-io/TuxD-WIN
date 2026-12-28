@@ -72,26 +72,35 @@ class ConfigAgentMixin:
                 self._send_config_response(request_id, False, error="home-assistant.url must be set")
                 return
 
-            if os.path.exists(_CONFIG_FILE):
-                with open(_CONFIG_FILE, "r", encoding="utf-8") as src, open(_CONFIG_FILE + ".bak", "w", encoding="utf-8", newline="") as dst:
-                    dst.write(src.read())
-
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=".", prefix=".tuxd-win.conf.", delete=False
-            ) as tmp:
-                tmp.write(content)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                temp_path = tmp.name
-            os.replace(temp_path, _CONFIG_FILE)
+            with _CONFIG_LOCK:
+                if os.path.exists(_CONFIG_FILE):
+                    with open(_CONFIG_FILE, "r", encoding="utf-8") as src, open(_CONFIG_FILE + ".bak", "w", encoding="utf-8", newline="") as dst:
+                        dst.write(src.read())
+                self._write_config(content)
             self._send_config_response(request_id, True)
         except Exception as e:
-            try:
-                if "temp_path" in locals():
-                    os.unlink(temp_path)
-            except Exception:
-                pass
             self._send_config_response(request_id, False, error=str(e))
+
+    @staticmethod
+    def _write_config(text):
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(_CONFIG_FILE)), prefix=".tuxd-win.conf.", delete=False
+        ) as tmp:
+            tmp.write(text.replace("\r\n", "\n"))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        try:
+            for attempt in range(5):
+                try:
+                    os.replace(tmp.name, _CONFIG_FILE)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.2)
+        except OSError:
+            os.unlink(tmp.name)
+            raise
 
     def _set_password_hash(self, password_hash):
         if password_hash and not is_password_hash(password_hash):
@@ -122,8 +131,7 @@ class ConfigAgentMixin:
         else:
             body = "\n" + line + body
         text = text[:head.end()] + body + text[body_end:]
-        with open(_CONFIG_FILE, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        self._write_config(text)
         self._config_own_write_mtime = os.path.getmtime(_CONFIG_FILE)
 
     def _send_config_response(self, request_id, ok, content=None, error=None, auth=None):

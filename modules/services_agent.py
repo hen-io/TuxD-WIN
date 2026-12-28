@@ -32,17 +32,24 @@ class ServicesMixin:
     def services_loop(self):
         if not self._services_enabled or not self._service_names:
             return
+        last = {}
+        failing = set()
         while not self._stop_event.is_set():
             down = []
             for name in self._service_names:
                 slug = slugify(name)
                 try:
                     status = psutil.win_service_get(name).as_dict().get("status", "unknown")
+                    failing.discard(name)
                 except psutil.NoSuchProcess:
                     status = "not_found"
+                    failing.discard(name)
                 except Exception as e:
-                    status = "unknown"
-                    print(f"TuxD-Win: could not query service {name!r}: {e!r}")
+                    status = last.get(name, "unknown")
+                    if name not in failing:
+                        failing.add(name)
+                        print(f"TuxD-Win: could not query service {name!r}: {e!r}")
+                last[name] = status
                 running = status == "running"
                 if not running and status != "unknown":
                     down.append(name)
